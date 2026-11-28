@@ -1,0 +1,707 @@
+From 425976b92dbf8cba572afeb4676a607ce63cf9b1 Mon Sep 17 00:00:00 2001
+From: Hector Raftakopoulos Gonzalez <hectoragofi@gmail.com>
+Date: Sat, 28 Nov 2026 15:34:07 +0100
+Subject: [PATCH 6/6] ggml-cuda: opt-in warp-per-page FP8 block-sparse KV
+ (INK_SPARSE_KV, default 0)
+
+---
+ ggml/src/ggml-cuda/fattn-common.cuh |  14 +-
+ ggml/src/ggml-cuda/fattn-sparse.cuh |  18 ++
+ ggml/src/ggml-cuda/fattn-vec.cuh    |  84 +++++--
+ ggml/src/ggml-cuda/fattn.cu         | 368 ++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/fattn.cuh        |   2 +
+ ggml/src/ggml-cuda/ggml-cuda.cu     |   3 +
+ src/llama-kv-cache.cpp              |  13 +
+ 7 files changed, 483 insertions(+), 19 deletions(-)
+ create mode 100644 ggml/src/ggml-cuda/fattn-sparse.cuh
+
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 9ed4e7ce2..ca91d2fd7 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -2,6 +2,7 @@
+ 
+ #include "common.cuh"
+ #include "convert.cuh"
++#include "fattn-sparse.cuh"
+ #include "vecdotq.cuh"
+ 
+ #include <cstdint>
+@@ -1050,7 +1051,7 @@ template <int DV, int ncols1, int ncols2>
+ void launch_fattn(
+     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
+     const int nbatch_fa, const bool need_f16_K, const bool need_f16_V, const bool stream_k, const bool use_sparse,
+-    const int warp_size = WARP_SIZE, const bool async_kv_preload = false
++    const int warp_size = WARP_SIZE, const bool async_kv_preload = false, const int sparse_n_pages = 0
+ ) {
+     constexpr int ncols = ncols1 * ncols2;
+ 
+@@ -1188,7 +1189,12 @@ void launch_fattn(
+     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
+     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
+     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
+-    const bool scan_mask = !dst->src[6] && !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
++    const bool scan_mask = sparse_n_pages == 0 && !dst->src[6] && !use_sparse && mask && mask->ne[2] == 1 && n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
++    if (sparse_n_pages > 0) {
++        GGML_ASSERT(!use_sparse && !kv_rows && mask != nullptr && mask->ne[2] == 1 && Q->ne[1] == 1 && Q->ne[3] == 1);
++        KV_max.alloc(1 + size_t(K->ne[2]) * size_t(sparse_n_pages));
++        ggml_cuda_fattn_sparse_select(K, Q, mask, KV_max.ptr, sparse_n_pages, main_stream);
++    }
+     if (scan_mask) {
+         const int64_t s31 = mask->nb[1] / sizeof(half2);
+         const int64_t s33 = mask->nb[3] / sizeof(half2);
+@@ -1218,7 +1224,7 @@ void launch_fattn(
+     GGML_ASSERT(max_blocks_per_sm > 0);
+     int parallel_blocks = max_blocks_per_sm;
+ 
+-    const int64_t n_kv = use_sparse ? n_kv_max : n_kv_cols;
++    const int64_t n_kv = sparse_n_pages > 0 ? int64_t(sparse_n_pages) * 128 : (use_sparse ? n_kv_max : n_kv_cols);
+     const int ntiles_KV = (n_kv + nbatch_fa - 1) / nbatch_fa; // Max. number of parallel blocks limited by KV cache length.
+ 
+     dim3 blocks_num;
+@@ -1339,7 +1345,7 @@ void launch_fattn(
+         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+         Q->ne[0], ne01,     Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
+-        K->ne[0], n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
++        K->ne[0], sparse_n_pages > 0 ? n_kv_cols : n_kv, K->ne[2], K->ne[3], nb11, nb12, nb13,
+         nb21, nb22, nb23,
+         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+         mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0,
+diff --git a/ggml/src/ggml-cuda/fattn-sparse.cuh b/ggml/src/ggml-cuda/fattn-sparse.cuh
+new file mode 100644
+index 000000000..02af57245
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fattn-sparse.cuh
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include "common.cuh"
++
++#include <cuda_runtime.h>
++#include <cstdint>
++
++static constexpr int INK_SPARSE_PAGE_SIZE = 128;
++static constexpr int INK_SPARSE_MAX_PAGES = 2048;
++static constexpr int INK_SPARSE_MAX_GQA   = 8;
++static constexpr int INK_SPARSE_N_SINK    = 4;
++static constexpr int INK_SPARSE_N_LOCAL   = 8;
++static constexpr int INK_SPARSE_N_FIXED   = INK_SPARSE_N_SINK + INK_SPARSE_N_LOCAL; // 12
++static constexpr int INK_SPARSE_MAX_SEL   = 268; // max K_top (256) + 12
++
++void ggml_cuda_fattn_sparse_select(
++        const ggml_tensor * K, const ggml_tensor * Q, const ggml_tensor * mask,
++        int32_t * KV_max_out, int32_t n_sel, cudaStream_t stream);
+diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
+index c34e63d75..a3bb10119 100644
+--- a/ggml/src/ggml-cuda/fattn-vec.cuh
++++ b/ggml/src/ggml-cuda/fattn-vec.cuh
+@@ -19,7 +19,7 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
+ // gqa_cols: decode (one Q column) with a per-head mask: the ncols columns of a block are the Q heads of one K/V head,
+ // so that K/V are read once per K/V head instead of once per Q head
+ template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool gqa_cols = false, int minb = 1, int ntkq_o = 0, int ntv_o = 0,
+-         bool indexed_bias = false, bool use_rows = false> // D == head size
++         bool indexed_bias = false, bool use_rows = false, bool sparse_pages = false> // D == head size
+ __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), minb)
+ static __global__ void flash_attn_ext_vec(
+         const char * Q_ptr,
+@@ -279,16 +279,33 @@ static __global__ void flash_attn_ext_vec(
+ #endif // V_DOT2_F32_F16_AVAILABLE
+     }
+ 
+-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+-    const int * rows = use_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
+-    if constexpr (!use_rows) {
++    const int k_VKQ_max = (!sparse_pages && KV_max) ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
++    const int n_sel_sp  = sparse_pages ? KV_max[0] : 0;
++    const int * sp_list = sparse_pages ? KV_max + 1 + (sequence*ne12 + head / gqa_ratio)*n_sel_sp : nullptr;
++    const int n_iter_sp = sparse_pages ? n_sel_sp : k_VKQ_max;
++    const int * rows    = use_rows ? KV_rows_ptr + int64_t(sequence)*ne11 : nullptr;
++    if constexpr (!use_rows && !sparse_pages) {
+         K += blockIdx.y*nthreads * nb11;
+         V += blockIdx.y*nthreads * nb21;
+     }
+-    maskh += blockIdx.y*nthreads;
+-    for (int k_VKQ_0 = blockIdx.y*nthreads; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nthreads,
+-             // Increment pointers after each loop:
+-             K += use_rows ? 0 : gridDim.y*nthreads*nb11, V += use_rows ? 0 : gridDim.y*nthreads*nb21, maskh += gridDim.y*nthreads) {
++    if constexpr (!sparse_pages) {
++        maskh += blockIdx.y*nthreads;
++    }
++    for (int it_kv = sparse_pages ? blockIdx.y : blockIdx.y*nthreads;
++             it_kv < n_iter_sp;
++             it_kv += sparse_pages ? gridDim.y : gridDim.y*nthreads,
++             // Increment pointers after each loop (normal path only):
++             K += (use_rows || sparse_pages) ? 0 : gridDim.y*nthreads*nb11,
++             V += (use_rows || sparse_pages) ? 0 : gridDim.y*nthreads*nb21,
++             maskh += sparse_pages ? 0 : gridDim.y*nthreads) {
++        const int sp_page = sparse_pages ? sp_list[it_kv] : 0;
++        if (sparse_pages && sp_page < 0) {
++            continue;
++        }
++        const int k_VKQ_0 = sparse_pages ? sp_page * nthreads : it_kv;
++        const char * K_it     = sparse_pages ? (K + int64_t(k_VKQ_0)*nb11) : K;
++        const char * V_it     = sparse_pages ? (V + int64_t(k_VKQ_0)*nb21) : V;
++        const half * maskh_it = sparse_pages ? (maskh + k_VKQ_0) : maskh;
+ 
+         // Calculate KQ tile and keep track of new maximum KQ values:
+         float KQ_reg[ncols]; // KQ in registers.
+@@ -306,7 +323,7 @@ static __global__ void flash_attn_ext_vec(
+ 
+ #pragma unroll
+             for (int j = 0; j < ncols; ++j) {
+-                float sum = vec_dot_KQ(K + (use_rows ? int64_t(max(row, 0))*nb11 : i_KQ*nb11), Q_reg[j], Q_i32[j], Q_ds[j]);
++                float sum = vec_dot_KQ(K_it + (use_rows ? int64_t(max(row, 0))*nb11 : i_KQ*nb11), Q_reg[j], Q_i32[j], Q_ds[j]);
+                 sum = warp_reduce_sum<nthreads_KQ>(sum);
+ 
+                 if (use_logit_softcap) {
+@@ -315,7 +332,7 @@ static __global__ void flash_attn_ext_vec(
+ 
+                 if constexpr (!indexed_bias) {
+                     if (mask && (ncols == 1 || j < ncols_valid)) {
+-                        sum += slope*__half2float(maskh[j*m_col_stride + i_KQ]);
++                        sum += slope*__half2float(maskh_it[j*m_col_stride + i_KQ]);
+                     }
+                     KQ_max_new[j] = fmaxf(KQ_max_new[j], sum + FATTN_KQ_MAX_OFFSET);
+                 }
+@@ -331,14 +348,14 @@ static __global__ void flash_attn_ext_vec(
+             if constexpr (indexed_bias && gqa_cols) {
+                 // one query, Q head head + j: the bias table of head j follows the one of head j - 1
+                 const int k = k_VKQ_0 + tid;
+-                const half mk = maskh[tid];
++                const half mk = maskh_it[tid];
+                 const int bin = head_bias.indices[k];
+                 const half m = uint32_t(bin) < head_bias.n_bins && j < ncols_valid ? __float2half(__half2float(mk) + head_bias.table[j*head_bias.n_bins + bin]) : mk;
+                 KQ_reg[j] += slope*__half2float(m);
+                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
+             } else if constexpr (indexed_bias) {
+                 const int k = k_VKQ_0 + tid;
+-                const half m = use_rows && rows[k] < 0 ? half(-INFINITY) : head_bias.add(maskh[j*ne11 + tid], ic0 + j, k);
++                const half m = use_rows && rows[k] < 0 ? half(-INFINITY) : head_bias.add(maskh_it[j*ne11 + tid], ic0 + j, k);
+                 KQ_reg[j] += slope*__half2float(m);
+                 KQ_max_new[j] = fmaxf(KQ_max[j], KQ_reg[j] + FATTN_KQ_MAX_OFFSET);
+             }
+@@ -373,7 +390,7 @@ static __global__ void flash_attn_ext_vec(
+ #pragma unroll
+         for (int k0 = 0; k0 < WARP_SIZE; k0 += V_cols_per_iter) {
+             const int k = threadIdx.y*WARP_SIZE + k0 + (nthreads_V == WARP_SIZE ? 0 : threadIdx.x / nthreads_V);
+-            const char * V_row = V + (use_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*nb21 : k*nb21);
++            const char * V_row = V_it + (use_rows ? int64_t(max(rows[k_VKQ_0 + k], 0))*nb21 : k*nb21);
+ 
+ #ifdef V_DOT2_F32_F16_AVAILABLE
+             half2 KQ_k[ncols];
+@@ -585,6 +602,30 @@ static __global__ void flash_attn_ext_vec(
+ #pragma clang diagnostic pop
+ #endif // __clang__
+ 
++static int ggml_cuda_fattn_vec_sparse_n_pages(const ggml_tensor * dst) {
++    static const int sparse_k = [] {
++        const char * e = getenv("INK_SPARSE_KV");
++        return e ? atoi(e) : 0;
++    }();
++    if (sparse_k <= 0) {
++        return 0;
++    }
++    const ggml_tensor * Q    = dst->src[0];
++    const ggml_tensor * K    = dst->src[1];
++    const ggml_tensor * mask = dst->src[3];
++    if (Q->ne[1] != 1 || Q->ne[3] != 1 || dst->src[5] != nullptr || mask == nullptr || mask->ne[2] != 1) {
++        return 0;
++    }
++    const int k_clamped = std::min(sparse_k, 256);
++    if (K->ne[1] % 128 != 0 || K->ne[1] < int64_t(k_clamped + 14) * 128 || K->ne[1] / 128 > 2048) {
++        return 0;
++    }
++    if ((Q->ne[2] / K->ne[2]) > 8) {
++        return 0;
++    }
++    return k_clamped + 12;
++}
++
+ template <int D, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool gqa_cols = false, int minb = 1, int ntkq_o = 0, int ntv_o = 0>
+ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+@@ -604,13 +645,26 @@ void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggm
+                                           flash_attn_ext_vec<D, cols_per_block, type_K, type_V, use_logit_softcap, gqa_cols, minb, ntkq_o, ntv_o, true, false>;
+         }
+     }
++    int sparse_n_pages = 0;
++    if constexpr (D == 128 && !use_logit_softcap && (type_K == GGML_TYPE_Q4_0 || type_K == GGML_TYPE_Q8_0 || type_K == GGML_TYPE_F16) && type_K == type_V && (gqa_cols || cols_per_block == 1)) {
++        sparse_n_pages = ggml_cuda_fattn_vec_sparse_n_pages(dst);
++        if (sparse_n_pages > 0) {
++            if constexpr (gqa_cols) {
++                fattn_kernel = dst->src[6] ? flash_attn_ext_vec<D, cols_per_block, type_K, type_V, false, true, minb, ntkq_o, ntv_o, true, false, true> :
++                                             flash_attn_ext_vec<D, cols_per_block, type_K, type_V, false, true, minb, ntkq_o, ntv_o, false, false, true>;
++            } else {
++                fattn_kernel = dst->src[6] ? flash_attn_ext_vec<D, cols_per_block, type_K, type_V, false, false, minb, ntkq_o, ntv_o, true, false, true> :
++                                             flash_attn_ext_vec<D, cols_per_block, type_K, type_V, false, false, minb, ntkq_o, ntv_o, false, false, true>;
++            }
++        }
++    }
+     const bool need_f16_K = type_K == GGML_TYPE_F16;
+     const bool need_f16_V = type_V == GGML_TYPE_F16;
+     constexpr size_t nbytes_shared = 0;
+     if constexpr (gqa_cols) {
+-        launch_fattn<D, 1, cols_per_block>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
++        launch_fattn<D, 1, cols_per_block>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false, WARP_SIZE, false, sparse_n_pages);
+     } else {
+-        launch_fattn<D, cols_per_block, 1>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false);
++        launch_fattn<D, cols_per_block, 1>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, D, need_f16_K, need_f16_V, false, false, WARP_SIZE, false, sparse_n_pages);
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index 733f314d8..54dcbb51a 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -1,10 +1,378 @@
+ #include "common.cuh"
+ #include "fattn-common.cuh"
+ #include "fattn-mma-f16.cuh"
++#include "fattn-sparse.cuh"
+ #include "fattn-tile.cuh"
+ #include "fattn-vec.cuh"
+ #include "fattn.cuh"
+ 
++#include <algorithm>
++#include <atomic>
++#include <cfloat>
++#include <climits>
++#include <mutex>
++#include <unordered_map>
++
++namespace {
++
++std::atomic<uint64_t> g_sparse_epoch_cpu{1};
++std::mutex            g_sparse_mutex;
++bool                  g_sparse_epoch_inited = false;
++uint64_t            * g_h_epoch_mapped = nullptr;
++uint64_t            * g_d_epoch_mapped = nullptr;
++
++struct ink_sparse_kv_state {
++    uint64_t * d_state = nullptr; // [2]: {built_epoch, last_built_page}
++    uint16_t * d_k_mm  = nullptr; // [cap_pages, ne12, 128] packed {f8_e4m3 min, f8_e4m3 max}
++    int        cap_pages = 0;
++    int        ne12      = 0;
++};
++
++std::unordered_map<const void *, ink_sparse_kv_state> g_sparse_states;
++
++__device__ __forceinline__ int ink_sparse_find_last_page(const half * mask, int ne11) {
++    const int tid = threadIdx.x;
++    const int total_pages = (ne11 + INK_SPARSE_PAGE_SIZE - 1) / INK_SPARSE_PAGE_SIZE;
++    int local_max = -1;
++    for (int p = tid; p < total_pages; p += blockDim.x) {
++        const int k0 = p * INK_SPARSE_PAGE_SIZE;
++        const bool ok =
++            isfinite(__half2float(mask[k0])) ||
++            isfinite(__half2float(mask[min(k0 + 32,  ne11 - 1)])) ||
++            isfinite(__half2float(mask[min(k0 + 64,  ne11 - 1)])) ||
++            isfinite(__half2float(mask[min(k0 + 127, ne11 - 1)]));
++        if (ok) {
++            local_max = p;
++        }
++    }
++    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
++        local_max = max(local_max, ggml_cuda_shfl_xor(local_max, offset, WARP_SIZE));
++    }
++    __shared__ int s_max[8];
++    if (tid % WARP_SIZE == 0) {
++        s_max[tid / WARP_SIZE] = local_max;
++    }
++    __syncthreads();
++    if (tid < WARP_SIZE) {
++        const int nw = blockDim.x / WARP_SIZE;
++        int v = tid < nw ? s_max[tid] : -1;
++        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
++            v = max(v, ggml_cuda_shfl_xor(v, offset, WARP_SIZE));
++        }
++        if (tid == 0) {
++            s_max[0] = v;
++        }
++    }
++    __syncthreads();
++    return s_max[0];
++}
++
++template <ggml_type type_K>
++__device__ __forceinline__ float ink_sparse_load_k_elem(const char * row, int d) {
++    if constexpr (type_K == GGML_TYPE_Q4_0) {
++        const block_q4_0 * blk = (const block_q4_0 *) row + (d / QK4_0);
++        const int iq = d % QK4_0;
++        const int q  = iq < 16 ? (int(blk->qs[iq] & 0x0F) - 8) : (int(blk->qs[iq - 16] >> 4) - 8);
++        return __half2float(blk->d) * float(q);
++    } else if constexpr (type_K == GGML_TYPE_Q8_0) {
++        const block_q8_0 * blk = (const block_q8_0 *) row + (d / QK8_0);
++        return __half2float(blk->d) * float(blk->qs[d % QK8_0]);
++    } else {
++        return __half2float(((const half *) row)[d]);
++    }
++}
++
++template <ggml_type type_K>
++__global__ void __launch_bounds__(128) fattn_sparse_summary_kernel(
++        const char * __restrict__ K,
++        const half * __restrict__ mask,
++        uint16_t   * __restrict__ k_mm_out,
++        const uint64_t * __restrict__ d_global_epoch,
++        const uint64_t * __restrict__ d_state,
++        const int ne11, const int ne12, const int cap_pages,
++        const size_t nb11, const size_t nb12) {
++    const int last_page = min(ink_sparse_find_last_page(mask, ne11), cap_pages - 1);
++    if (last_page < 0) {
++        return;
++    }
++
++    const uint64_t g_epoch   = *(const volatile uint64_t *) d_global_epoch;
++    const uint64_t l_epoch   = d_state[0];
++    const int      prev_last = (int) d_state[1];
++
++    const int start_p = (l_epoch != g_epoch || prev_last > last_page)
++        ? 0
++        : (prev_last > 0 ? prev_last - 1 : 0);
++
++    const int h_kv = blockIdx.y;
++    const int d    = threadIdx.x; // 0..127
++
++    for (int p = start_p + blockIdx.x; p <= last_page; p += gridDim.x) {
++        float mn = FLT_MAX;
++        float mx = -FLT_MAX;
++        const int k_base = p * INK_SPARSE_PAGE_SIZE;
++        for (int tok = 0; tok < INK_SPARSE_PAGE_SIZE; ++tok) {
++            const int k = k_base + tok;
++            if (k < ne11 && isfinite(__half2float(mask[k]))) {
++                const char * row = K + int64_t(k) * nb11 + int64_t(h_kv) * nb12;
++                const float v = ink_sparse_load_k_elem<type_K>(row, d);
++                mn = fminf(mn, v);
++                mx = fmaxf(mx, v);
++            }
++        }
++        if (mn > mx) {
++            mn = 0.0f;
++            mx = 0.0f;
++        }
++        const int64_t out_idx = (int64_t(p) * ne12 + h_kv) * 128 + d;
++        k_mm_out[out_idx] = uint16_t(ggml_cuda_fp32_to_f8_e4m3(mn)) | (uint16_t(ggml_cuda_fp32_to_f8_e4m3(mx)) << 8);
++    }
++}
++
++__global__ void __launch_bounds__(256) fattn_sparse_select_kernel(
++        const char     * __restrict__ Q,
++        const half     * __restrict__ mask,
++        const uint16_t * __restrict__ k_mm,
++        const uint64_t * __restrict__ d_global_epoch,
++        uint64_t       * __restrict__ d_state,
++        int32_t        * __restrict__ pages_out,
++        const int ne11, const int ne12, const int gqa_ratio, const int n_sel,
++        const int cap_pages, const size_t q_nb2) {
++    const int h_kv = blockIdx.x;
++    const int tid  = threadIdx.x;
++
++    const int last_page = min(ink_sparse_find_last_page(mask, ne11), cap_pages - 1);
++
++    if (h_kv == 0 && tid == 0) {
++        pages_out[0] = n_sel;
++        d_state[0] = *(const volatile uint64_t *) d_global_epoch;
++        d_state[1] = (uint64_t) max(last_page, 0);
++    }
++
++    int32_t * out = pages_out + 1 + h_kv * n_sel;
++    const int n_active = last_page >= 0 ? last_page + 1 : 0;
++    if (n_active <= n_sel) {
++        for (int i = tid; i < n_sel; i += blockDim.x) {
++            out[i] = i < n_active ? i : -1;
++        }
++        return;
++    }
++
++    __shared__ float   s_scores[INK_SPARSE_MAX_PAGES];
++    __shared__ int32_t s_idx[INK_SPARSE_MAX_PAGES];
++    __shared__ float   s_q[INK_SPARSE_MAX_GQA * 128];
++    __shared__ int32_t s_sel[512];
++
++    if (tid < 128) {
++        for (int g = 0; g < gqa_ratio; ++g) {
++            const float * qh = (const float *) (Q + int64_t(h_kv * gqa_ratio + g) * q_nb2);
++            s_q[g * 128 + tid] = qh[tid];
++        }
++    }
++    __syncthreads();
++
++    const int warp_id = tid / WARP_SIZE; // 0..7
++    const int lane    = tid % WARP_SIZE; // 0..31
++
++    const int cand_start = INK_SPARSE_N_SINK;
++    const int cand_end   = min(last_page - INK_SPARSE_N_LOCAL, cand_start + INK_SPARSE_MAX_PAGES - 1);
++    const int n_cand     = cand_end >= cand_start ? (cand_end - cand_start + 1) : 0;
++
++    // 1 warp per candidate page, zero inner barriers
++    for (int p = cand_start + warp_id; p <= cand_end; p += 8) {
++        const uint16_t * pk = k_mm + (int64_t(p) * ne12 + h_kv) * 128;
++        float sum[INK_SPARSE_MAX_GQA];
++        for (int g = 0; g < gqa_ratio; ++g) {
++            sum[g] = 0.0f;
++        }
++#pragma unroll
++        for (int sub = 0; sub < 4; ++sub) {
++            const int d = lane + sub * WARP_SIZE;
++            const uint16_t packed = pk[d];
++            const float kmn = ggml_cuda_f8_e4m3_to_fp32(uint8_t(packed & 0xFF));
++            const float kmx = ggml_cuda_f8_e4m3_to_fp32(uint8_t(packed >> 8));
++            for (int g = 0; g < gqa_ratio; ++g) {
++                const float qv = s_q[g * 128 + d];
++                sum[g] += fmaxf(qv * kmn, qv * kmx);
++            }
++        }
++        float best = -FLT_MAX;
++        for (int g = 0; g < gqa_ratio; ++g) {
++            const float sc = warp_reduce_sum<WARP_SIZE>(sum[g]);
++            best = fmaxf(best, sc);
++        }
++        if (lane == 0) {
++            const int m = p - cand_start;
++            s_scores[m] = best;
++            s_idx[m]    = p;
++        }
++    }
++    __syncthreads();
++
++    int P2 = 1;
++    while (P2 < n_cand && P2 < INK_SPARSE_MAX_PAGES) {
++        P2 <<= 1;
++    }
++    for (int i = n_cand + tid; i < P2; i += blockDim.x) {
++        s_scores[i] = -FLT_MAX;
++        s_idx[i]    = INT_MAX;
++    }
++    __syncthreads();
++
++    for (int k = 2; k <= P2; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            for (int i = tid; i < P2; i += blockDim.x) {
++                const int ixj = i ^ j;
++                if (ixj > i) {
++                    const bool desc = (i & k) == 0;
++                    const float sa = s_scores[i];
++                    const float sb = s_scores[ixj];
++                    const int32_t ia = s_idx[i];
++                    const int32_t ib = s_idx[ixj];
++                    const bool i_better = (sa != sb) ? (sa > sb) : (ia < ib);
++                    if (desc ? !i_better : i_better) {
++                        s_scores[i]   = sb;
++                        s_scores[ixj] = sa;
++                        s_idx[i]      = ib;
++                        s_idx[ixj]    = ia;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    const int n_top = n_sel - INK_SPARSE_N_FIXED;
++    if (tid < INK_SPARSE_N_SINK) {
++        s_sel[tid] = tid;
++    }
++    for (int i = tid; i < n_top; i += blockDim.x) {
++        s_sel[INK_SPARSE_N_SINK + i] = i < n_cand ? s_idx[i] : INT_MAX;
++    }
++    if (tid < INK_SPARSE_N_LOCAL) {
++        s_sel[n_sel - INK_SPARSE_N_LOCAL + tid] = last_page - (INK_SPARSE_N_LOCAL - 1) + tid;
++    }
++
++    int M2 = 1;
++    while (M2 < n_sel) {
++        M2 <<= 1;
++    }
++    for (int i = n_sel + tid; i < M2; i += blockDim.x) {
++        s_sel[i] = INT_MAX;
++    }
++    __syncthreads();
++
++    for (int k = 2; k <= M2; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            for (int i = tid; i < M2; i += blockDim.x) {
++                const int ixj = i ^ j;
++                if (ixj > i) {
++                    const bool asc = (i & k) == 0;
++                    const int32_t a = s_sel[i];
++                    const int32_t b = s_sel[ixj];
++                    if (asc ? (a > b) : (a < b)) {
++                        s_sel[i]   = b;
++                        s_sel[ixj] = a;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    for (int i = tid; i < n_sel; i += blockDim.x) {
++        const int32_t p = s_sel[i];
++        out[i] = (p == INT_MAX) ? -1 : p;
++    }
++}
++
++} // namespace
++
++extern "C" void ggml_backend_cuda_fattn_sparse_invalidate(void) {
++    const uint64_t next = g_sparse_epoch_cpu.fetch_add(1, std::memory_order_seq_cst) + 1;
++    if (g_h_epoch_mapped != nullptr) {
++        *(volatile uint64_t *) g_h_epoch_mapped = next;
++        std::atomic_thread_fence(std::memory_order_seq_cst);
++    }
++}
++
++void ggml_cuda_fattn_sparse_select(
++        const ggml_tensor * K, const ggml_tensor * Q, const ggml_tensor * mask,
++        int32_t * KV_max_out, int32_t n_sel, cudaStream_t stream) {
++    GGML_ASSERT(K->ne[0] == 128);
++    GGML_ASSERT(Q->ne[1] == 1 && Q->ne[3] == 1);
++    GGML_ASSERT(mask != nullptr && mask->ne[2] == 1);
++
++    const int ne11      = (int) K->ne[1];
++    const int ne12      = (int) K->ne[2];
++    const int gqa_ratio = (int) (Q->ne[2] / K->ne[2]);
++    GGML_ASSERT(gqa_ratio >= 1 && gqa_ratio <= INK_SPARSE_MAX_GQA);
++    GGML_ASSERT(n_sel > INK_SPARSE_N_FIXED && n_sel <= INK_SPARSE_MAX_SEL);
++
++    const ggml_tensor * k_base = K;
++    while (k_base->view_src != nullptr) {
++        k_base = k_base->view_src;
++    }
++    const int cap_from_src = (int) (k_base->ne[1] / INK_SPARSE_PAGE_SIZE);
++    const int need_pages   = std::min(INK_SPARSE_MAX_PAGES, std::max(cap_from_src, (ne11 + INK_SPARSE_PAGE_SIZE - 1) / INK_SPARSE_PAGE_SIZE));
++
++    ink_sparse_kv_state st;
++    {
++        std::lock_guard<std::mutex> lock(g_sparse_mutex);
++        if (!g_sparse_epoch_inited) {
++            CUDA_CHECK(cudaHostAlloc((void **) &g_h_epoch_mapped, sizeof(uint64_t), cudaHostAllocMapped));
++            CUDA_CHECK(cudaHostGetDevicePointer((void **) &g_d_epoch_mapped, g_h_epoch_mapped, 0));
++            *(volatile uint64_t *) g_h_epoch_mapped = g_sparse_epoch_cpu.load(std::memory_order_relaxed);
++            g_sparse_epoch_inited = true;
++        }
++        auto & entry = g_sparse_states[K->data];
++        if (entry.d_k_mm == nullptr || entry.cap_pages < need_pages || entry.ne12 != ne12) {
++            if (entry.d_state) { CUDA_CHECK(cudaFree(entry.d_state)); entry.d_state = nullptr; }
++            if (entry.d_k_mm)  { CUDA_CHECK(cudaFree(entry.d_k_mm));  entry.d_k_mm  = nullptr; }
++            const size_t nbytes = size_t(need_pages) * ne12 * 128 * sizeof(uint16_t);
++            CUDA_CHECK(cudaMalloc((void **) &entry.d_state, 2 * sizeof(uint64_t)));
++            CUDA_CHECK(cudaMemset(entry.d_state, 0, 2 * sizeof(uint64_t)));
++            CUDA_CHECK(cudaMalloc((void **) &entry.d_k_mm, nbytes));
++            entry.cap_pages = need_pages;
++            entry.ne12      = ne12;
++        }
++        st = entry;
++    }
++
++    const dim3 grid_sum(32, ne12, 1);
++    const dim3 blk_sum(128, 1, 1);
++    switch (K->type) {
++        case GGML_TYPE_Q4_0:
++            ggml_cuda_kernel_launch(fattn_sparse_summary_kernel<GGML_TYPE_Q4_0>,
++                ggml_cuda_kernel_launch_params(grid_sum, blk_sum, 0, stream),
++                (const char *) K->data, (const half *) mask->data, st.d_k_mm,
++                g_d_epoch_mapped, st.d_state, ne11, ne12, st.cap_pages, K->nb[1], K->nb[2]);
++            break;
++        case GGML_TYPE_Q8_0:
++            ggml_cuda_kernel_launch(fattn_sparse_summary_kernel<GGML_TYPE_Q8_0>,
++                ggml_cuda_kernel_launch_params(grid_sum, blk_sum, 0, stream),
++                (const char *) K->data, (const half *) mask->data, st.d_k_mm,
++                g_d_epoch_mapped, st.d_state, ne11, ne12, st.cap_pages, K->nb[1], K->nb[2]);
++            break;
++        case GGML_TYPE_F16:
++            ggml_cuda_kernel_launch(fattn_sparse_summary_kernel<GGML_TYPE_F16>,
++                ggml_cuda_kernel_launch_params(grid_sum, blk_sum, 0, stream),
++                (const char *) K->data, (const half *) mask->data, st.d_k_mm,
++                g_d_epoch_mapped, st.d_state, ne11, ne12, st.cap_pages, K->nb[1], K->nb[2]);
++            break;
++        default:
++            GGML_ABORT("unsupported K type in fattn sparse summary");
++    }
++
++    const dim3 grid_sel(ne12, 1, 1);
++    const dim3 blk_sel(256, 1, 1);
++    ggml_cuda_kernel_launch(fattn_sparse_select_kernel,
++        ggml_cuda_kernel_launch_params(grid_sel, blk_sel, 0, stream),
++        (const char *) Q->data, (const half *) mask->data, st.d_k_mm,
++        g_d_epoch_mapped, st.d_state, KV_max_out, ne11, ne12, gqa_ratio, n_sel, st.cap_pages, Q->nb[2]);
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ #if !defined(GGML_USE_MUSA)
+ 
+ // one list per group of ncols1 queries: a column is selected if any query of the group can see it
+diff --git a/ggml/src/ggml-cuda/fattn.cuh b/ggml/src/ggml-cuda/fattn.cuh
+index f9a7e15fb..5feb2e19d 100644
+--- a/ggml/src/ggml-cuda/fattn.cuh
++++ b/ggml/src/ggml-cuda/fattn.cuh
+@@ -5,3 +5,5 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+ bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst);
+ 
+ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst);
++
++extern "C" void ggml_backend_cuda_fattn_sparse_invalidate(void);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 1ad59ebb1..f1a94ceb0 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -7037,6 +7037,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+     if (strcmp(name, "ggml_backend_get_features") == 0) {
+         return (void *)ggml_backend_cuda_get_features;
+     }
++    if (strcmp(name, "ggml_backend_cuda_fattn_sparse_invalidate") == 0) {
++        return (void *)ggml_backend_cuda_fattn_sparse_invalidate;
++    }
+     return nullptr;
+ }
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 399aa6c33..6973b90fa 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -422,6 +422,14 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
+     }
+ }
+ 
++static void llama_kv_cache_sparse_invalidate() {
++    if (auto * reg = ggml_backend_reg_by_name("CUDA")) {
++        if (auto fn = (void (*)(void)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_fattn_sparse_invalidate")) {
++            fn();
++        }
++    }
++}
++
+ void llama_kv_cache::clear(bool data) {
+     for (uint32_t s = 0; s < n_stream; ++s) {
+         v_cells[s].reset();
+@@ -433,6 +441,7 @@ void llama_kv_cache::clear(bool data) {
+             ggml_backend_buffer_clear(buf.get(), 0);
+         }
+     }
++    llama_kv_cache_sparse_invalidate();
+ }
+ 
+ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+@@ -489,6 +498,8 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+         }
+     }
+ 
++    llama_kv_cache_sparse_invalidate();
++
+     return true;
+ }
+ 
+@@ -2703,6 +2714,8 @@ bool llama_kv_cache::state_read_meta(llama_io_read_i & io, uint32_t strm, uint32
+         head = 0;
+     }
+ 
++    llama_kv_cache_sparse_invalidate();
++
+     return true;
+ }
+ 
+-- 
+2.50.1.windows.1
+

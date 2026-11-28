@@ -1,0 +1,14 @@
+{
+ "name": "opt6c-32k-spec",
+ "exe": "C:\\Users\\hecto\\models\\inkling\\build-next-ib\\bin\\Release\\llama-server.exe",
+ "args": [
+  "-m", "C:\\Users\\hecto\\models\\inkling\\custom\\Inkling-2-Mini-mix-IQ3core-NVFP4outer-mainline-bf16ctrl.gguf",
+  "-ngl", "99", "-c", "32768", "--jinja", "-ctk", "q8_0", "-ctv", "q8_0",
+  "--load-mode", "mlock", "-ub", "1024",
+  "-ot", "blk\\.([0-5]|1[89]|2[0-3])\\.ffn_.*_exps\\.=CPU",
+  "--moe-cache-mib", "600", "--moe-cache-cpu-share", "0.95",
+  "--cache-ram", "2048",
+  "--spec-type", "ngram-mod"
+ ],
+ "env": {"LLAMA_MOE_CACHE_SWAP": "1", "INK_SPARSE_KV": "0"}
+}

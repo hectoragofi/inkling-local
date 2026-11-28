@@ -1,0 +1,467 @@
+From 5d25fa19c1f299209871468fea57ab2216fefa08 Mon Sep 17 00:00:00 2001
+From: Hector Raftakopoulos Gonzalez <hectoragofi@gmail.com>
+Date: Sat, 28 Nov 2026 14:17:12 +0100
+Subject: [PATCH 3/6] llama: complete LLAMA_MOE_CACHE_SWAP=1 phase-swapped VRAM
+ MoE cache
+
+---
+ ggml/include/ggml-alloc.h   |   2 +
+ ggml/include/ggml-backend.h |   2 +
+ ggml/src/ggml-alloc.c       |  15 +++
+ ggml/src/ggml-backend.cpp   |   8 ++
+ src/llama-context.cpp       |  24 ++++
+ src/llama-moe-cache.cpp     | 234 +++++++++++++++++++++++++++++++++++-
+ src/llama-moe-cache.h       |  12 ++
+ 7 files changed, 291 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/include/ggml-alloc.h b/ggml/include/ggml-alloc.h
+index 81cce2e2a..2be115e7f 100644
+--- a/ggml/include/ggml-alloc.h
++++ b/ggml/include/ggml-alloc.h
+@@ -72,6 +72,8 @@ GGML_API bool ggml_gallocr_reserve_n(
+ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph);
+ 
+ GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
++// the buffer of buffer_id if it is a single chunk, else NULL
++GGML_API ggml_backend_buffer_t ggml_gallocr_get_buffer(ggml_gallocr_t galloc, int buffer_id);
+ 
+ // Utils
+ // Create a buffer and allocate all the tensors in a ggml_context
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index afb86338a..70060c6bf 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -366,6 +366,8 @@ extern "C" {
+ 
+     GGML_API ggml_backend_buffer_type_t ggml_backend_sched_get_buffer_type(ggml_backend_sched_t sched, ggml_backend_t backend);
+     GGML_API size_t                     ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backend_t backend);
++    // the compute buffer of a backend if it is a single buffer, else NULL
++    GGML_API ggml_backend_buffer_t      ggml_backend_sched_get_buffer(ggml_backend_sched_t sched, ggml_backend_t backend);
+ 
+     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
+     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 90082d861..fb2261c34 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -1113,6 +1113,21 @@ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
+     return ggml_vbuffer_size(galloc->buffers[buffer_id]);
+ }
+ 
++ggml_backend_buffer_t ggml_gallocr_get_buffer(ggml_gallocr_t galloc, int buffer_id) {
++    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
++
++    struct vbuffer * vb = galloc->buffers[buffer_id];
++    if (vb == NULL || vb->chunks[0] == NULL) {
++        return NULL;
++    }
++    for (int c = 1; c < GGML_VBUFFER_MAX_CHUNKS; c++) {
++        if (vb->chunks[c] != NULL) {
++            return NULL;
++        }
++    }
++    return vb->chunks[0];
++}
++
+ // utils
+ 
+ static struct ggml_tensor ** ggml_backend_alloc_ctx_tensors_from_buft_collect(
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 8e175649b..8c2c5f708 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -2565,6 +2565,14 @@ size_t ggml_backend_sched_get_buffer_size(ggml_backend_sched_t sched, ggml_backe
+     return ggml_gallocr_get_buffer_size(sched->galloc, backend_index);
+ }
+ 
++ggml_backend_buffer_t ggml_backend_sched_get_buffer(ggml_backend_sched_t sched, ggml_backend_t backend) {
++    GGML_ASSERT(sched);
++    int backend_index = ggml_backend_sched_backend_id(sched, backend);
++    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
++
++    return ggml_gallocr_get_buffer(sched->galloc, backend_index);
++}
++
+ void ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend) {
+     GGML_ASSERT(sched);
+     int backend_index = ggml_backend_sched_backend_id(sched, backend);
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 579267224..d8c3b4e8b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -844,6 +844,18 @@ void llama_context::sched_reserve() {
+ 
+     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
+ 
++    // with LLAMA_MOE_CACHE_SWAP, the MoE cache lives above what the graphs of small batches use
++    std::map<ggml_backend_t, size_t> swap_lo;
++    if (moe_cache && moe_cache->swap_enabled() && !model.no_alloc() && n_tokens > (uint32_t) llama_moe_cache::max_batch && n_seqs == 1) {
++        const uint32_t n_small = (uint32_t) llama_moe_cache::max_batch;
++        if (!graph_reserve(n_small, 1, std::min(n_small, cparams.n_outputs_max), mctx.get())) {
++            throw std::runtime_error("failed to allocate compute buffers for the MoE cache swap");
++        }
++        for (auto * backend : backend_ptrs) {
++            swap_lo[backend] = ggml_backend_sched_get_buffer_size(sched.get(), backend);
++        }
++    }
++
+     // reserve pp (prompt processing) graph first so that buffers are only allocated once
+     {
+         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
+@@ -911,6 +923,10 @@ void llama_context::sched_reserve() {
+         }
+     }
+ 
++    if (moe_cache && moe_cache->swap_enabled() && !model.no_alloc()) {
++        moe_cache->swap_place(sched.get(), swap_lo);
++    }
++
+     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+         ggml_backend_t             backend = backend_ptrs[i];
+         ggml_backend_buffer_type_t buft    = backend_buft[i];
+@@ -1819,6 +1835,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
++    // with LLAMA_MOE_CACHE_SWAP, large batches use the memory of the MoE cache
++    if (moe_cache) {
++        moe_cache->swap_phase(sched.get(), ubatch.n_tokens);
++    }
++
+     // the new graph parameters
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+@@ -1858,6 +1879,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             ret = GGML_STATUS_ALLOC_FAILED;
+             return nullptr;
+         }
++        if (moe_cache) {
++            moe_cache->swap_check(sched.get());
++        }
+ 
+         gf_res_prev_active = res;
+     }
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 30ce51cb5..331456618 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -87,6 +87,30 @@ struct moe_cache_lru {
+         seen.assign(n_expert, 0);
+     }
+ 
++    void clear_slots() {
++        for (auto & c : canon) {
++            std::fill(c.begin(), c.end(), empty);
++        }
++        for (int32_t * s : slot_map) {
++            if (s != nullptr) {
++                std::fill(s, s + n_expert, empty);
++            }
++        }
++        std::fill(key_of.begin(), key_of.end(), -1);
++        for (int32_t s = 0; s < n_slots; ++s) {
++            prev[s] = s - 1;
++            next[s] = s + 1 < n_slots ? s + 1 : -1;
++        }
++        for (int c = 0; c < n_class; ++c) {
++            head[c] = -1;
++            tail[c] = -1;
++        }
++        head[0] = 0;
++        tail[0] = n_slots - 1;
++        std::fill(list_of.begin(), list_of.end(), 0);
++        n_filled = 0;
++    }
++
+     // move slot s to the most recently used end of list c
+     void move(int32_t s, int c) {
+         const int from = list_of[s];
+@@ -344,6 +368,11 @@ struct llama_moe_cache::impl {
+         ggml_context_ptr ctx;
+         ggml_backend_buffer_ptr buf;
+         size_t buf_size = 0;
++
++        // LLAMA_MOE_CACHE_SWAP: banks placed at the tail of the backend compute buffer
++        ggml_backend_buffer_t swap_buf      = nullptr;
++        size_t                swap_buf_size = 0;
++        size_t                swap_lo       = 0;
+     };
+ 
+     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
+@@ -380,7 +409,7 @@ struct llama_moe_cache::impl {
+         size_t bytes  = 0;
+     };
+ 
+-    static constexpr int64_t max_batch = 32;
++    static constexpr int64_t max_batch = 16;
+ 
+     int32_t n_expert_used;
+ 
+@@ -401,6 +430,8 @@ struct llama_moe_cache::impl {
+     float    cpu_share = 0.0f;
+     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
+     int32_t  n_zero    = 0; // zero slots per group
++    bool     swap      = false;
++    bool     swap_dirty = false;
+ 
+     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
+     FILE * trace = nullptr;
+@@ -415,6 +446,9 @@ struct llama_moe_cache::impl {
+ 
+     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
++        if (const char * s = getenv("LLAMA_MOE_CACHE_SWAP"); s != nullptr && atoi(s) != 0 && !no_alloc) {
++            swap = true;
++        }
+         for (size_t i = 0; i < backends.size(); ++i) {
+             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
+             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+@@ -619,8 +653,8 @@ struct llama_moe_cache::impl {
+             if (!d.ctx) {
+                 continue;
+             }
+-            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc, "MoE cache");
+-            if (!no_alloc) {
++            d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, no_alloc || swap, "MoE cache");
++            if (!no_alloc && !swap) {
+                 ggml_backend_buffer_clear(d.buf.get(), 0);
+                 d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
+             }
+@@ -906,6 +940,176 @@ struct llama_moe_cache::impl {
+             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+         }
+     }
++
++    void clear_slots() {
++        for (group & g : groups) {
++            if (g.n_slots == 0) {
++                continue;
++            }
++            g.lru.clear_slots();
++            for (int32_t il : g.layers) {
++                layer & l = layers[il];
++                l.cpu_acc = 0;
++                if (l.cpu_map != nullptr && !l.cpu_experts.empty()) {
++                    int32_t * cm = (int32_t *) l.cpu_map->data;
++                    for (int32_t e : l.cpu_experts) {
++                        cm[e] = -1;
++                    }
++                    l.cpu_experts.clear();
++                }
++            }
++        }
++    }
++
++    void place_device(ggml_backend_sched_t sched, size_t id) {
++        device & d = devices[id];
++        if (!d.ctx || d.buf_size == 0) {
++            return;
++        }
++        ggml_backend_buffer_t cbuf = ggml_backend_sched_get_buffer(sched, d.backend);
++        const size_t csize = ggml_backend_sched_get_buffer_size(sched, d.backend);
++        if (cbuf == nullptr) {
++            throw std::runtime_error("LLAMA_MOE_CACHE_SWAP requires a single-chunk compute buffer");
++        }
++        const size_t align = ggml_backend_buffer_get_alignment(cbuf);
++        const size_t need  = d.buf_size;
++        const size_t guard = 16u << 20;
++        if (csize < d.swap_lo + guard + need) {
++            const double avail = csize > d.swap_lo + guard ? (csize - d.swap_lo - guard) / 1048576.0 : 0.0;
++            throw std::runtime_error(format("LLAMA_MOE_CACHE_SWAP: need %.1f MiB above small-batch buffer, only %.1f MiB available",
++                need / 1048576.0, avail));
++        }
++        const size_t off = ((csize - need) / align) * align;
++        GGML_ASSERT(off >= d.swap_lo + guard);
++
++        uint8_t * base_ptr = (uint8_t *) ggml_backend_buffer_get_base(cbuf) + off;
++        uint8_t * ptr = base_ptr;
++        d.swap_buf      = cbuf;
++        d.swap_buf_size = csize;
++        for (group & g : groups) {
++            if (g.id != (int32_t) id || g.n_slots == 0) {
++                continue;
++            }
++            for (ggml_tensor * bank : g.banks) {
++                bank->data = ptr;
++                ptr += GGML_PAD(ggml_nbytes(bank), align);
++                memset_bank(d, g, bank);
++            }
++            for (int32_t il : g.layers) {
++                for (ggml_tensor * w : layers[il].experts) {
++                    ggml_tensor * cached = bindings.at(w).cached;
++                    cached->data = (uint8_t *) cached->view_src->data + cached->view_offs;
++                }
++            }
++        }
++        ggml_backend_synchronize(d.backend);
++        LLAMA_LOG_INFO("%s: MoE cache swapped into %s compute buffer at +%.2f MiB (%.2f MiB, lo %.2f MiB / total %.2f MiB)\n",
++            __func__, ggml_backend_buft_name(d.buft), off / 1048576.0, need / 1048576.0, d.swap_lo / 1048576.0, csize / 1048576.0);
++    }
++
++    static void memset_bank(const device & d, const group & g, ggml_tensor * bank) {
++        static const std::vector<uint8_t> zeros(4u << 20, 0);
++        const size_t start = (size_t) g.n_slots * bank->nb[2];
++        const size_t total = ggml_nbytes(bank);
++        for (size_t off = start; off < total; ) {
++            const size_t chunk = std::min(zeros.size(), total - off);
++            ggml_backend_tensor_set_async(d.backend, bank, zeros.data(), off, chunk);
++            off += chunk;
++        }
++    }
++
++    void swap_place(ggml_backend_sched_t sched, const std::map<ggml_backend_t, size_t> & lo) {
++        if (!swap) {
++            return;
++        }
++        if (lo.empty()) {
++            // ubatch <= max_batch: no prefill compute headroom to swap into, fall back to a dedicated buffer
++            swap = false;
++            for (device & d : devices) {
++                if (!d.ctx) {
++                    continue;
++                }
++                for (ggml_tensor * t = ggml_get_first_tensor(d.ctx.get()); t != nullptr; t = ggml_get_next_tensor(d.ctx.get(), t)) {
++                    t->buffer = nullptr;
++                    t->data   = nullptr;
++                }
++                d.buf = llama_memory_bufs::alloc_buf(d.ctx.get(), d.buft, false, "MoE cache");
++                ggml_backend_buffer_clear(d.buf.get(), 0);
++                d.buf_size = ggml_backend_buffer_get_size(d.buf.get());
++                ggml_backend_buffer_set_usage(d.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            }
++            return;
++        }
++        for (size_t id = 0; id < devices.size(); ++id) {
++            device & d = devices[id];
++            if (!d.ctx || d.buf_size == 0) {
++                continue;
++            }
++            const auto it = lo.find(d.backend);
++            d.swap_lo = it != lo.end() ? it->second : 0;
++            place_device(sched, id);
++        }
++        clear_slots();
++        swap_dirty = false;
++    }
++
++    void swap_phase(ggml_backend_sched_t sched, int64_t n_tokens) {
++        GGML_UNUSED(sched);
++        if (!swap) {
++            return;
++        }
++        if (n_tokens > max_batch) {
++            if (!swap_dirty) {
++                clear_slots();
++                swap_dirty = true;
++            }
++        } else if (swap_dirty) {
++            for (device & d : devices) {
++                if (d.ctx && d.buf_size > 0) {
++                    ggml_backend_synchronize(d.backend);
++                }
++            }
++            for (group & g : groups) {
++                if (g.n_slots == 0) {
++                    continue;
++                }
++                const device & d = devices[g.id];
++                for (ggml_tensor * bank : g.banks) {
++                    memset_bank(d, g, bank);
++                }
++            }
++            for (device & d : devices) {
++                if (d.ctx && d.buf_size > 0) {
++                    ggml_backend_synchronize(d.backend);
++                }
++            }
++            swap_dirty = false;
++        }
++    }
++
++    void swap_check(ggml_backend_sched_t sched) {
++        if (!swap) {
++            return;
++        }
++        bool moved = false;
++        for (size_t id = 0; id < devices.size(); ++id) {
++            device & d = devices[id];
++            if (!d.ctx || d.buf_size == 0) {
++                continue;
++            }
++            ggml_backend_buffer_t cbuf = ggml_backend_sched_get_buffer(sched, d.backend);
++            const size_t csize = ggml_backend_sched_get_buffer_size(sched, d.backend);
++            if (cbuf != d.swap_buf || csize != d.swap_buf_size) {
++                ggml_backend_synchronize(d.backend);
++                place_device(sched, id);
++                moved = true;
++            }
++        }
++        if (moved) {
++            clear_slots();
++            swap_dirty = false;
++        }
++    }
+ };
+ 
+ llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+@@ -1002,9 +1206,11 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor
+ 
+ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {
+     std::map<ggml_backend_buffer_type_t, size_t> res;
+-    for (const auto & d : pimpl->devices) {
+-        if (d.buf) {
+-            res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
++    if (!pimpl->swap) {
++        for (const auto & d : pimpl->devices) {
++            if (d.buf) {
++                res[ggml_backend_buffer_get_type(d.buf.get())] += d.buf_size;
++            }
+         }
+     }
+     if (pimpl->buf_host) {
+@@ -1012,3 +1218,19 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
+     }
+     return res;
+ }
++
++bool llama_moe_cache::swap_enabled() const {
++    return pimpl->swap;
++}
++
++void llama_moe_cache::swap_place(ggml_backend_sched_t sched, const std::map<ggml_backend_t, size_t> & lo) {
++    pimpl->swap_place(sched, lo);
++}
++
++void llama_moe_cache::swap_phase(ggml_backend_sched_t sched, int64_t n_tokens) {
++    pimpl->swap_phase(sched, n_tokens);
++}
++
++void llama_moe_cache::swap_check(ggml_backend_sched_t sched) {
++    pimpl->swap_check(sched);
++}
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 833eac360..9945557eb 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -62,6 +62,18 @@ public:
+ 
+     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+ 
++    // ubatches of up to max_batch tokens read their experts from the cache
++    static constexpr int64_t max_batch = 16;
++
++    // LLAMA_MOE_CACHE_SWAP=1: the banks live at the end of the compute buffer of their device, above the lo bytes used
++    // by the graphs of up to max_batch tokens; larger batches overwrite them and empty the cache, which refills after
++    bool swap_enabled() const;
++    void swap_place(ggml_backend_sched_t sched, const std::map<ggml_backend_t, size_t> & lo);
++    // before the graph of a ubatch of n_tokens tokens
++    void swap_phase(ggml_backend_sched_t sched, int64_t n_tokens);
++    // after a graph is allocated: the banks move with the compute buffer
++    void swap_check(ggml_backend_sched_t sched);
++
+ private:
+     struct impl;
+     std::unique_ptr<impl> pimpl;
+-- 
+2.50.1.windows.1
+

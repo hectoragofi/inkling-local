@@ -1,0 +1,207 @@
+From 3cad404f8f6876a5a0218261d43512d63e081388 Mon Sep 17 00:00:00 2001
+From: Hector Raftakopoulos Gonzalez <hectoragofi@gmail.com>
+Date: Sat, 28 Nov 2026 15:21:44 +0100
+Subject: [PATCH 4/6] ggml-cuda: vectorize BF16 loop controller loads in
+ inkling2
+
+---
+ ggml/src/ggml-cuda/inkling2.cu | 114 +++++++++++++++++++++++++--------
+ 1 file changed, 88 insertions(+), 26 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/inkling2.cu b/ggml/src/ggml-cuda/inkling2.cu
+index abdffb8d4..ffa08c63c 100644
+--- a/ggml/src/ggml-cuda/inkling2.cu
++++ b/ggml/src/ggml-cuda/inkling2.cu
+@@ -31,6 +31,10 @@ static bool inkling2_is_f32_rows(const ggml_tensor * t) {
+     return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float);
+ }
+ 
++static bool inkling2_is_f32_or_bf16_rows(const ggml_tensor * t) {
++    return (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16) && t->nb[0] == ggml_type_size(t->type);
++}
++
+ // the inputs of a fused chain must come from outside it: the skipped nodes of the chain are never computed
+ static bool inkling2_outside(const ggml_cgraph * cgraph, int i, int n, std::initializer_list<const ggml_tensor *> tensors) {
+     for (const ggml_tensor * t : tensors) {
+@@ -1440,8 +1444,9 @@ static constexpr int INKLING2_CTRL_DOWN_BLOCK = 1024;
+ 
+ // one block per token and group of 1024/mmvf_block outputs: the norms once per block, then each group of mmvf_block
+ // threads computes one output in the order of mul_mat_vec_f
++template <bool bf16_w, bool vec4_w = false>
+ static __global__ void __launch_bounds__(INKLING2_CTRL_DOWN_BLOCK) inkling2_ctrl_down_f32(
+-        const float * a_ptr, const float * b_ptr, const float * w_ptr, float * dst_ptr, const int n, const int n_out,
++        const float * a_ptr, const float * b_ptr, const void * w_ptr, float * dst_ptr, const int n, const int n_out,
+         const int64_t a_s1, const int64_t b_s1, const int64_t w_s1, const float eps_a, const float eps_b,
+         const int mmvf_block) {
+     constexpr int nw = INKLING2_CTRL_DOWN_BLOCK/WARP_SIZE;
+@@ -1478,14 +1483,37 @@ static __global__ void __launch_bounds__(INKLING2_CTRL_DOWN_BLOCK) inkling2_ctrl
+     // the dot over the concatenation [rms_norm(a), rms_norm(b)] in the order of mul_mat_vec_f
+     float sumf = 0.0f;
+     if (o < n_out) {
+-        const float * w = w_ptr + o*w_s1;
+-        for (int col2 = gt; col2 < n; col2 += mmvf_block) {
+-            const int    j  = 2*col2;
+-            const float2 wv = ((const float2 *) w)[col2];
+-            const float2 xv = j < n ? ((const float2 *) a)[col2] : ((const float2 *) b)[col2 - n/2];
+-            const float  sc = j < n ? scale_a : scale_b;
+-            sumf += wv.x*__fmul_rn(sc, xv.x);
+-            sumf += wv.y*__fmul_rn(sc, xv.y);
++        if constexpr (bf16_w && vec4_w) {
++            const uint2 * w4 = (const uint2 *) ((const nv_bfloat16 *) w_ptr + o*w_s1);
++            for (int col4 = gt; col4 < n/2; col4 += mmvf_block) {
++                const uint2 packed = w4[col4];
++                nv_bfloat162 wb0, wb1;
++                memcpy(&wb0, &packed.x, sizeof(wb0));
++                memcpy(&wb1, &packed.y, sizeof(wb1));
++                const float2 wv0 = __bfloat1622float2(wb0);
++                const float2 wv1 = __bfloat1622float2(wb1);
++                const float4 xv  = col4 < n4 ? ((const float4 *) a)[col4] : ((const float4 *) b)[col4 - n4];
++                const float  sc  = col4 < n4 ? scale_a : scale_b;
++                sumf += wv0.x*__fmul_rn(sc, xv.x);
++                sumf += wv0.y*__fmul_rn(sc, xv.y);
++                sumf += wv1.x*__fmul_rn(sc, xv.z);
++                sumf += wv1.y*__fmul_rn(sc, xv.w);
++            }
++        } else {
++            for (int col2 = gt; col2 < n; col2 += mmvf_block) {
++                const int j = 2*col2;
++                float2 wv;
++                if constexpr (bf16_w) {
++                    const nv_bfloat162 wb = ((const nv_bfloat162 *) ((const nv_bfloat16 *) w_ptr + o*w_s1))[col2];
++                    wv = __bfloat1622float2(wb);
++                } else {
++                    wv = ((const float2 *) ((const float *) w_ptr + o*w_s1))[col2];
++                }
++                const float2 xv = j < n ? ((const float2 *) a)[col2] : ((const float2 *) b)[col2 - n/2];
++                const float  sc = j < n ? scale_a : scale_b;
++                sumf += wv.x*__fmul_rn(sc, xv.x);
++                sumf += wv.y*__fmul_rn(sc, xv.y);
++            }
+         }
+     }
+     sumf = warp_reduce_sum<WARP_SIZE>(sumf);
+@@ -1525,7 +1553,7 @@ static bool inkling2_match_ctrl_down(const ggml_cgraph * cgraph, int i, ggml_cud
+         return false;
+     }
+     if (!inkling2_is_f32_rows(a) || !inkling2_is_f32_rows(b) || !ggml_are_same_shape(a, b) || a->ne[2] != 1 ||
+-            a->ne[3] != 1 || !inkling2_is_f32_rows(w) || w->ne[0] != 2*n || w->ne[2] != 1 || w->ne[3] != 1 ||
++            a->ne[3] != 1 || !inkling2_is_f32_or_bf16_rows(w) || w->ne[0] != 2*n || w->ne[2] != 1 || w->ne[3] != 1 ||
+             dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[0] != w->ne[1] || dst->ne[1] != n_tok ||
+             n > INT_MAX || w->ne[1] > INT_MAX || !inkling2_ctrl_tokens_ok(w, n_tok)) {
+         return false;
+@@ -1540,9 +1568,10 @@ static bool inkling2_match_ctrl_down(const ggml_cgraph * cgraph, int i, ggml_cud
+     if (INKLING2_CTRL_DOWN_BLOCK % inkling2_mmvf_block_size(w->ne[0], WARP_SIZE) != 0 || !inkling2_outside(cgraph, i, 4, { a, b, w })) {
+         return false;
+     }
++    const size_t w_align = w->type == GGML_TYPE_BF16 ? 4 : 8;
+     if (n % 4 != 0 || n/4 <= 512 || n/4 > INKLING2_CTRL_DOWN_BLOCK || !ggml_cuda_is_aligned(a, 16) ||
+             !ggml_cuda_is_aligned(b, 16) || (uintptr_t) norm_a->data % 16 != 0 || (uintptr_t) norm_b->data % 16 != 0 ||
+-            !ggml_cuda_is_aligned(w, 8) || ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != WARP_SIZE) {
++            !ggml_cuda_is_aligned(w, w_align) || ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != WARP_SIZE) {
+         return false;
+     }
+ 
+@@ -1570,10 +1599,23 @@ static void inkling2_ctrl_down(ggml_backend_cuda_context & ctx, const ggml_cuda_
+ 
+     const ggml_cuda_kernel_launch_params params(dim3((n_out + n_groups - 1)/n_groups, a->ne[1], 1),
+             dim3(INKLING2_CTRL_DOWN_BLOCK, 1, 1), 0, ctx.stream());
+-    ggml_cuda_kernel_launch(inkling2_ctrl_down_f32, params, (const float *) a->data, (const float *) b->data,
+-            (const float *) w->data, (float *) args.dst->data, n, n_out, (int64_t) (a->nb[1]/sizeof(float)),
+-            (int64_t) (b->nb[1]/sizeof(float)), (int64_t) (w->nb[1]/sizeof(float)),
+-            ggml_get_op_params_f32(args.node[0], 0), ggml_get_op_params_f32(args.node[1], 0), mmvf_block);
++    const int64_t a_s1 = (int64_t) (a->nb[1]/sizeof(float));
++    const int64_t b_s1 = (int64_t) (b->nb[1]/sizeof(float));
++    const int64_t w_s1 = (int64_t) (w->nb[1]/ggml_type_size(w->type));
++    const float eps_a  = ggml_get_op_params_f32(args.node[0], 0);
++    const float eps_b  = ggml_get_op_params_f32(args.node[1], 0);
++    if (w->type == GGML_TYPE_BF16) {
++        if ((uintptr_t) w->data % 8 == 0 && w->nb[1] % 8 == 0) {
++            ggml_cuda_kernel_launch(inkling2_ctrl_down_f32<true, true>, params, (const float *) a->data, (const float *) b->data,
++                    w->data, (float *) args.dst->data, n, n_out, a_s1, b_s1, w_s1, eps_a, eps_b, mmvf_block);
++        } else {
++            ggml_cuda_kernel_launch(inkling2_ctrl_down_f32<true, false>, params, (const float *) a->data, (const float *) b->data,
++                    w->data, (float *) args.dst->data, n, n_out, a_s1, b_s1, w_s1, eps_a, eps_b, mmvf_block);
++        }
++    } else {
++        ggml_cuda_kernel_launch(inkling2_ctrl_down_f32<false, false>, params, (const float *) a->data, (const float *) b->data,
++                w->data, (float *) args.dst->data, n, n_out, a_s1, b_s1, w_s1, eps_a, eps_b, mmvf_block);
++    }
+ }
+ 
+ // ---------------------------------------------------------------------------------------------------------------------
+@@ -1583,8 +1625,9 @@ static void inkling2_ctrl_down(ggml_backend_cuda_context & ctx, const ggml_cuda_
+ // 2l and 2l + 1 (one float2), then the xor-butterfly warp sum. The results are the bits of the unfused ops.
+ static constexpr int INKLING2_CTRL_OUT_ROWS = 8; // output elements (warps) per block
+ 
++template <bool bf16_w>
+ static __global__ void __launch_bounds__(INKLING2_CTRL_OUT_ROWS*WARP_SIZE) inkling2_ctrl_out_f32(
+-        const float * f_ptr, const float * g_ptr, const float * h_ptr, const float * x_ptr, const float * m_ptr,
++        const void * f_ptr, const void * g_ptr, const float * h_ptr, const float * x_ptr, const float * m_ptr,
+         float * dst_ptr, const int n, const int n_h, const int64_t n_rows,
+         const int64_t f_s1, const int64_t g_s1, const int64_t x_s1, const int64_t m_s1) {
+     ggml_cuda_pdl_lc();
+@@ -1602,8 +1645,16 @@ static __global__ void __launch_bounds__(INKLING2_CTRL_OUT_ROWS*WARP_SIZE) inkli
+     float dg = 0.0f;
+     if (2*lane < n_h) {
+         const float2 hv = ((const float2 *) (h_ptr + t*n_h))[lane];
+-        const float2 fv = ((const float2 *) (f_ptr + r*f_s1))[lane];
+-        const float2 gv = ((const float2 *) (g_ptr + r*g_s1))[lane];
++        float2 fv, gv;
++        if constexpr (bf16_w) {
++            const nv_bfloat162 fb = ((const nv_bfloat162 *) ((const nv_bfloat16 *) f_ptr + r*f_s1))[lane];
++            const nv_bfloat162 gb = ((const nv_bfloat162 *) ((const nv_bfloat16 *) g_ptr + r*g_s1))[lane];
++            fv = __bfloat1622float2(fb);
++            gv = __bfloat1622float2(gb);
++        } else {
++            fv = ((const float2 *) ((const float *) f_ptr + r*f_s1))[lane];
++            gv = ((const float2 *) ((const float *) g_ptr + r*g_s1))[lane];
++        }
+         df += fv.x*hv.x;
+         df += fv.y*hv.y;
+         dg += gv.x*hv.x;
+@@ -1650,12 +1701,14 @@ static bool inkling2_match_ctrl_out(const ggml_cgraph * cgraph, int i, ggml_cuda
+     const int64_t n   = dst->ne[0];
+ 
+     // the replicated mul_mat_vec_f order covers ranks up to 2*WARP_SIZE (one block of one warp)
+-    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != WARP_SIZE || n_h > 2*WARP_SIZE || n_h % 2 != 0 || f->nb[1] % 8 != 0 || g->nb[1] % 8 != 0 || (uintptr_t) f->data % 8 != 0 ||
+-            (uintptr_t) g->data % 8 != 0 || (uintptr_t) h->data % 8 != 0) {
++    const size_t w_align = f->type == GGML_TYPE_BF16 ? 4 : 8;
++    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != WARP_SIZE || n_h > 2*WARP_SIZE || n_h % 2 != 0 ||
++            f->nb[1] % w_align != 0 || g->nb[1] % w_align != 0 || (uintptr_t) f->data % w_align != 0 ||
++            (uintptr_t) g->data % w_align != 0 || (uintptr_t) h->data % 8 != 0) {
+         return false;
+     }
+-    if (h->type != GGML_TYPE_F32 || !ggml_is_contiguous(h) || h->ne[1] != dst->ne[1] || !inkling2_is_f32_rows(f) ||
+-            !inkling2_is_f32_rows(g) || f->ne[0] != n_h || g->ne[0] != n_h || f->ne[1] != n || g->ne[1] != n ||
++    if (h->type != GGML_TYPE_F32 || !ggml_is_contiguous(h) || h->ne[1] != dst->ne[1] || !inkling2_is_f32_or_bf16_rows(f) ||
++            !inkling2_is_f32_or_bf16_rows(g) || f->type != g->type || f->ne[0] != n_h || g->ne[0] != n_h || f->ne[1] != n || g->ne[1] != n ||
+             f->ne[2] != 1 || g->ne[2] != 1 || !inkling2_is_f32_rows(x) || !inkling2_is_f32_rows(m) ||
+             !ggml_are_same_shape(x, dst) || !ggml_are_same_shape(m, dst) || dst->type != GGML_TYPE_F32 ||
+             !ggml_is_contiguous(dst) || !inkling2_ctrl_tokens_ok(f, dst->ne[1]) || !inkling2_ctrl_tokens_ok(g, dst->ne[1]) ||
+@@ -1690,10 +1743,19 @@ static void inkling2_ctrl_out(ggml_backend_cuda_context & ctx, const ggml_cuda_i
+ 
+     const ggml_cuda_kernel_launch_params params(dim3((n_rows + INKLING2_CTRL_OUT_ROWS - 1)/INKLING2_CTRL_OUT_ROWS, 1, 1),
+             dim3(WARP_SIZE, INKLING2_CTRL_OUT_ROWS, 1), 0, ctx.stream());
+-    ggml_cuda_kernel_launch(inkling2_ctrl_out_f32, params, (const float *) f->data, (const float *) g->data,
+-            (const float *) h->data, (const float *) x->data, (const float *) m->data, (float *) args.dst->data, n,
+-            (int) h->ne[0], n_rows, (int64_t) (f->nb[1]/sizeof(float)), (int64_t) (g->nb[1]/sizeof(float)),
+-            (int64_t) (x->nb[1]/sizeof(float)), (int64_t) (m->nb[1]/sizeof(float)));
++    const int64_t f_s1 = (int64_t) (f->nb[1]/ggml_type_size(f->type));
++    const int64_t g_s1 = (int64_t) (g->nb[1]/ggml_type_size(g->type));
++    const int64_t x_s1 = (int64_t) (x->nb[1]/sizeof(float));
++    const int64_t m_s1 = (int64_t) (m->nb[1]/sizeof(float));
++    if (f->type == GGML_TYPE_BF16) {
++        ggml_cuda_kernel_launch(inkling2_ctrl_out_f32<true>, params, f->data, g->data,
++                (const float *) h->data, (const float *) x->data, (const float *) m->data, (float *) args.dst->data, n,
++                (int) h->ne[0], n_rows, f_s1, g_s1, x_s1, m_s1);
++    } else {
++        ggml_cuda_kernel_launch(inkling2_ctrl_out_f32<false>, params, f->data, g->data,
++                (const float *) h->data, (const float *) x->data, (const float *) m->data, (float *) args.dst->data, n,
++                (int) h->ne[0], n_rows, f_s1, g_s1, x_s1, m_s1);
++    }
+ }
+ 
+ // ---------------------------------------------------------------------------------------------------------------------
+-- 
+2.50.1.windows.1
+
