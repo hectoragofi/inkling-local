@@ -15,7 +15,8 @@ if os.path.exists(os.path.join(ROOT, ".gpu-busy")):
 exe = os.path.join(ROOT, build, "llama-perplexity.exe")  # a snapshot dir holds the binaries directly
 if not os.path.exists(exe):
     exe = os.path.join(ROOT, build, r"bin\Release\llama-perplexity.exe")
-args = [exe, "-m", ROOT + r"\custom\Inkling-2-Mini-mix-IQ3core-NVFP4outer-mainline.gguf", "-f", ROOT + r"\quality\corpus.txt",
+model_path = env.get("KLD_MODEL", ROOT + r"\custom\Inkling-2-Mini-mix-IQ3core-NVFP4outer-mainline.gguf")
+args = [exe, "-m", model_path, "-f", ROOT + r"\quality\corpus.txt",
         "--kl-divergence-base", ROOT + r"\quality\base-q4kxl.kld", "--kl-divergence", "-c", "512", "--chunks", "20", "-b", "2048",
         "-ngl", "99", "--load-mode", "none", "-ot", r"blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU"] + extra
 os.makedirs(os.path.join(HERE, "logs"), exist_ok=True)

@@ -1,0 +1,175 @@
+From 51f569102465743714947d792e6a775e1e75274f Mon Sep 17 00:00:00 2001
+From: Hector Raftakopoulos Gonzalez <hectoragofi@gmail.com>
+Date: Sat, 28 Nov 2026 15:28:08 +0100
+Subject: [PATCH 5/6] ggml-cuda: 1-warp-per-row zero-barrier small_k and Ada
+ sm_89 L2 prefetch in mmvq
+
+---
+ ggml/src/ggml-cuda/mmvq.cu | 104 ++++++++++++++++++++++++++++++++++---
+ 1 file changed, 98 insertions(+), 6 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 6f10428e6..f967f618e 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -9,7 +9,7 @@
+ // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
+ // has little exposed latency left to hide and the extra requests cost more than they save.
+ // For perf data, see https://github.com/ggml-org/llama.cpp/pull/26705#issuecomment-5569335031
+-#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
++#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10 || __CUDA_ARCH__ == GGML_CUDA_CC_ADA_LOVELACE
+ // returns true only for those quants that benefit from prefetch and false otherwise
+ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
+     switch (type) {
+@@ -17,11 +17,14 @@ static constexpr __host__ __device__ bool mmvq_should_prefetch(ggml_type type) {
+         case GGML_TYPE_Q5_0:
+         case GGML_TYPE_Q8_0:
+         case GGML_TYPE_MXFP4:
++        case GGML_TYPE_NVFP4:
+         case GGML_TYPE_Q3_K:
+         case GGML_TYPE_Q4_K:
+         case GGML_TYPE_Q5_K:
+         case GGML_TYPE_Q6_K:
+         case GGML_TYPE_IQ1_M:
++        case GGML_TYPE_IQ2_S:
++        case GGML_TYPE_IQ3_XXS:
+         case GGML_TYPE_IQ4_NL:
+         case GGML_TYPE_IQ4_XS:
+             return true;
+@@ -769,6 +772,86 @@ static __global__ void mul_mat_vec_q(
+         }
+     }
+ 
++    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
++
++    if constexpr (ncols_dst == 1 && small_k) {
++        // Dedicated 1-warp-per-row fast path: zero __syncthreads(), zero shared memory reduction.
++        const int row = row0 + threadIdx.y;
++        if (uint32_t(row) >= stride_col_dst) {
++            return;
++        }
++        constexpr int blocks_per_iter_1warp = vdr * warp_size / qi;
++        const int kbx_offset_row = sample_x*stride_sample_x + channel_x*stride_channel_x + row*stride_row_x;
++
++        float tmp_w = 0.0f;
++        float tmp_gate_w = 0.0f;
++        for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter_1warp) {
++            const int kby = kbx * (qk/QK8_1);
++            const int kqs = vdr * (threadIdx.x % (qi/vdr));
++            tmp_w += vec_dot_q_cuda(vx, &y[kby], kbx_offset_row + kbx, kqs);
++            if constexpr (has_fusion) {
++                if (use_gate) {
++                    tmp_gate_w += vec_dot_q_cuda(vgate, &y[kby], kbx_offset_row + kbx, kqs);
++                }
++            }
++        }
++        tmp_w = warp_reduce_sum<warp_size>(tmp_w);
++        if constexpr (has_fusion) {
++            if (use_gate) {
++                tmp_gate_w = warp_reduce_sum<warp_size>(tmp_gate_w);
++            }
++        }
++        if (threadIdx.x == 0) {
++            float result = tmp_w;
++            if constexpr (has_fusion) {
++                const uint32_t channel_bias = ids ? channel_x : channel_dst;
++                if constexpr (type == GGML_TYPE_NVFP4) {
++                    if (use_scale) {
++                        result *= x_scale[ids ? channel_x : 0];
++                    }
++                }
++                if (use_bias) {
++                    result += x_bias[sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row];
++                }
++                if (use_gate) {
++                    float gate_value = tmp_gate_w;
++                    if constexpr (type == GGML_TYPE_NVFP4) {
++                        if (use_gate_scale) {
++                            gate_value *= gate_scale[ids ? channel_x : 0];
++                        }
++                    }
++                    if (use_gate_bias) {
++                        gate_value += gate_bias[sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row];
++                    }
++                    switch (active_glu) {
++                        case GGML_GLU_OP_SWIGLU:
++                            result *= ggml_cuda_op_silu_single(gate_value);
++                            break;
++                        case GGML_GLU_OP_GEGLU:
++                            result *= ggml_cuda_op_gelu_single(gate_value);
++                            break;
++                        case GGML_GLU_OP_SWIGLU_OAI:
++                            result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
++                            break;
++                        case GGML_GLU_OP_SWIGLU_CLAMP:
++                            result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
++                            break;
++                        default:
++                            result = result * gate_value;
++                            break;
++                    }
++                }
++            }
++            dst[sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row] = result;
++        }
++        if constexpr (!has_fusion) {
++            GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate_w);
++        }
++        if constexpr (type != GGML_TYPE_NVFP4) {
++            GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale);
++        }
++        return;
++    }
+ 
+     [[maybe_unused]] float x_biases[ncols_dst]    = { 0.0f };
+     [[maybe_unused]] float gate_biases[ncols_dst] = { 0.0f };
+@@ -809,7 +892,6 @@ static __global__ void mul_mat_vec_q(
+     float tmp[ncols_dst][rows_per_cuda_block] = {{0.0f}};
+     float tmp_gate[ncols_dst][rows_per_cuda_block] = {{0.0f}};
+ 
+-    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
+     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
+ 
+     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+@@ -818,7 +900,7 @@ static __global__ void mul_mat_vec_q(
+         // x block quant index when casting the quants to int
+         const int kqs = vdr * (tid % (qi/vdr));
+ 
+-#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10
++#if __CUDA_ARCH__ == GGML_CUDA_CC_GB10 || __CUDA_ARCH__ == GGML_CUDA_CC_ADA_LOVELACE
+         // start the next iterations' weight loads early
+         if constexpr (mmvq_should_prefetch(type)) {
+             // loop iterations, not blocks; q3_K and q6_K keep the distance in blocks they had with vdr 1
+@@ -855,8 +937,10 @@ static __global__ void mul_mat_vec_q(
+         }
+     }
+ 
+-    __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
+-    [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
++    constexpr int shmem_warps = (ncols_dst == 1 && small_k) ? 1 : (nwarps-1 > 0 ? nwarps-1 : 1);
++    constexpr int shmem_rows  = (ncols_dst == 1 && small_k) ? 1 : rows_per_cuda_block;
++    __shared__ float tmp_shared[shmem_warps][ncols_dst][shmem_rows][warp_size];
++    [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && !(ncols_dst == 1 && small_k) && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][shmem_rows][warp_size];
+ 
+     if (threadIdx.y > 0) {
+ #pragma unroll
+@@ -1235,7 +1319,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
+         const bool is_nvidia_pascal_older = GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA;
+ 
+         if (is_nvidia_turing_plus) {
+-            if (ncols_dst == 1 &&
++            if (cc == GGML_CUDA_CC_ADA_LOVELACE && ncols_dst == 1) {
++                if (has_ids && ((type == GGML_TYPE_IQ3_XXS && blocks_per_row_x <= 16) ||
++                                (type == GGML_TYPE_IQ2_S   && blocks_per_row_x <= 16) ||
++                                (type == GGML_TYPE_NVFP4   && blocks_per_row_x <= 36))) {
++                    use = true;
++                } else if (type == GGML_TYPE_IQ3_S) {
++                    use = false;
++                }
++            } else if (ncols_dst == 1 &&
+                     std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
+                 use = false;
+             }
+-- 
+2.50.1.windows.1
+

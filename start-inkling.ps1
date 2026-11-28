@@ -10,16 +10,20 @@
 # back. The keeper sits on 8080, remembers each reply's thinking and puts it back; llama-server moves to 8079.
 #   -NoSpec    no ngram-mod speculation (greedy output is then identical to plain decoding)
 # ngram-mod speculation: copy-heavy replies (code edits) about 2x faster, free text unchanged. Needs a self-built server.
-# Server, best first: build-ib\ (mainline llama.cpp + patches\next: ~33 tok/s, 419 tok/s prefill at 32K),
+# Server, best first: build-fast\ (opt-50tok + bf16ctrl: ~36.3 tok/s, 661 prefill at 32K; ~29.8 / 25.3 deep, 647 prefill at 128K),
+# build-ib\ (mainline llama.cpp + patches\next: ~33 tok/s, 419 tok/s prefill at 32K),
 # build-rb\ (realugbun inkling2-speed fork, ~31 tok/s), else unsloth's prebuilt (~26 tok/s).
 # Weights are pinned in RAM (--load-mode mlock): under RAM pressure Windows paged the CPU experts out and decode fell to <1 tok/s. Needs ~10 GB free RAM at start.
 param([switch]$Safe, [switch]$Long, [switch]$Compress, [switch]$Greedy, [switch]$NoKeeper, [switch]$NoSpec,
       [ValidateSet("", "minimal", "low", "medium", "high", "xhigh")][string]$Effort = "")
+$fast = "$PSScriptRoot\build-fast\bin\Release\llama-server.exe"
 $ib = "$PSScriptRoot\build-ib\bin\Release\llama-server.exe"
 $fork = "$PSScriptRoot\build-rb\bin\Release\llama-server.exe"
+$bf16ctrl = "$PSScriptRoot\custom\Inkling-2-Mini-mix-IQ3core-NVFP4outer-mainline-bf16ctrl.gguf"
 $mainline = "$PSScriptRoot\custom\Inkling-2-Mini-mix-IQ3core-NVFP4outer-mainline.gguf"
 $spec = @(); $kind = "prebuilt"
-if (Test-Path $ib) { $exe = $ib; $m = $mainline; $kind = "ib" }
+if (Test-Path $fast) { $exe = $fast; $m = if (Test-Path $bf16ctrl) { $bf16ctrl } else { $mainline }; $kind = "fast" }
+elseif (Test-Path $ib) { $exe = $ib; $m = $mainline; $kind = "ib" }
 elseif (Test-Path $fork) { $exe = $fork; $m = $mainline; $kind = "rb" }
 else { $exe = "$PSScriptRoot\llama\llama-server.exe"; $m = "$PSScriptRoot\custom\Inkling-2-Mini-mix-IQ3core-NVFP4outer.gguf" }
 if ($kind -ne "prebuilt" -and -not $NoSpec) { $spec = @("--spec-type", "ngram-mod") }
@@ -43,7 +47,21 @@ try {
 $temp = "1.0"; if ($Greedy) { $temp = "0" }
 $ctx = "32768"; $kv = "q8_0"; $ub = "80"; $ot = 'blk\.([0-5]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU'
 $extra = @()
-if ($kind -eq "ib") {
+$prev_swap = $env:LLAMA_MOE_CACHE_SWAP
+$prev_sparse = $env:INK_SPARSE_KV
+if ($kind -eq "fast") {
+  $env:INK_SPARSE_KV = "0"
+  if ($Long) {
+    $ctx = "131072"; $kv = "q4_0"; $ub = "1024"; $ot = 'blk\.([0-6]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU'
+    $env:LLAMA_MOE_CACHE_SWAP = $null
+  } elseif ($Safe) {
+    $ub = "80"; $ot = 'blk\.([0-7]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU'
+    $env:LLAMA_MOE_CACHE_SWAP = $null
+  } else {
+    $ub = "1024"; $extra += @("--moe-cache-mib", "600", "--moe-cache-cpu-share", "0.95")
+    $env:LLAMA_MOE_CACHE_SWAP = "1"
+  }
+} elseif ($kind -eq "ib") {
   # Measured in hillclimb\next (A/B/A, KLD unchanged): 32K 32.7 tok/s + 419 prefill; 128K 29.1, 25.1 at 107K deep.
   $ub = "384"; $extra += @("--moe-cache-mib", "256", "--moe-cache-cpu-share", "0.95")
   if ($Safe) { $ub = "80"; $extra = @(); $ot = 'blk\.([0-7]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU' }
@@ -76,5 +94,7 @@ try {
     -ngl 99 -c $ctx --jinja -ctk $kv -ctv $kv --load-mode mlock -ub $ub -ot $ot --cache-ram 2048 `
     @spec @extra --temp $temp --top-p 1.0 --top-k 0 --min-p 0.0
 } finally {
+  $env:LLAMA_MOE_CACHE_SWAP = $prev_swap
+  $env:INK_SPARSE_KV = $prev_sparse
   if ($keeper -and -not $keeper.HasExited) { Stop-Process -Id $keeper.Id -ErrorAction SilentlyContinue }
 }

@@ -1,0 +1,12 @@
+{
+ "name": "final-128k",
+ "exe": "C:\\Users\\hecto\\models\\inkling\\build-fast\\bin\\Release\\llama-server.exe",
+ "args": [
+  "-m", "C:\\Users\\hecto\\models\\inkling\\custom\\Inkling-2-Mini-mix-IQ3core-NVFP4outer-mainline-bf16ctrl.gguf",
+  "-ngl", "99", "-c", "131072", "--jinja", "-ctk", "q4_0", "-ctv", "q4_0",
+  "--load-mode", "mlock", "-ub", "1024",
+  "-ot", "blk\\.([0-6]|1[89]|2[0-3])\\.ffn_.*_exps\\.=CPU",
+  "--cache-ram", "2048"
+ ],
+ "env": {"INK_SPARSE_KV": "0"}
+}
