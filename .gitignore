@@ -35,3 +35,4 @@ hillclimb/next/route/
 hillclimb/next/corpus/
 keeper-cache.jsonl
 build-ib/
+build-fast/
