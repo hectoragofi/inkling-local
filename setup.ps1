@@ -1,11 +1,12 @@
 # One-shot setup for Inkling 2 Mini on an 8 GB NVIDIA GPU (Windows).
 #   .\setup.ps1             build mainline llama.cpp + patches\next if the toolchain is there (~33 tok/s), else use the prebuilt
 #   .\setup.ps1 -Prebuilt   skip the build, use unsloth's prebuilt llama.cpp (~26 tok/s, no ngram speculation)
+#   .\setup.ps1 -Uncensored also fetch AtomicChat's abliterated build (13.3 GB) for start-inkling.ps1 -Uncensored
 #   .\setup.ps1 -Clean      afterwards delete the two source GGUFs (~29 GB) that the tuned file was mixed from
 # Safe to re-run: every step skips work that is already done. Downloads resume.
 # Needs: NVIDIA GPU + driver, Python 3.10+, ~60 GB free (~31 GB after -Clean), git.
 # Fork build also needs: CUDA Toolkit 13.x, Visual Studio 2022 (C++ workload), CMake.
-param([switch]$Prebuilt, [switch]$Clean)
+param([switch]$Prebuilt, [switch]$Clean, [switch]$Uncensored)
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 Set-Location $root
@@ -137,6 +138,15 @@ else {
   }
   # The bundle ships without the CUDA runtime; without it CUDA silently doesn't load.
   if (-not (Test-Path "$root\llama\cudart64_13.dll")) { Copy-Cudart "$root\llama" }
+}
+
+# ---------------------------------------------------------------- uncensored build (optional)
+# AtomicChat's abliterated GGUF: refusal direction removed from the weights. Used by start-inkling.ps1 -Uncensored.
+# Not from Thinking Machines; ~1.5 MMLU points lower. Pinned revision.
+if ($Uncensored) {
+  Step "Uncensored model (AtomicChat AD-IQ3_S, 13.3 GB)"
+  New-Item -ItemType Directory -Force "$root\custom" | Out-Null
+  Get-File "https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF/resolve/08c8d66f208fc48bb0d801cd5374e38fc691cfd3/Inkling-2-Mini-Uncensored-AD-IQ3_S.gguf" "$root\custom\Inkling-2-Mini-Uncensored-AD-IQ3_S.gguf"
 }
 
 # ---------------------------------------------------------------- cleanup

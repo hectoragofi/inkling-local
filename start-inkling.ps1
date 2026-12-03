@@ -3,6 +3,11 @@
 #   -Long      128K context (q4_0 KV, experts of 0-6 + 18-23 on CPU; 0-7 on older builds)
 #   -Compress  also start the LLMLingua-2 compressing proxy: point apps at http://127.0.0.1:8081/v1
 #   -Greedy    temperature 0 by default (clients can still override per request). Copy-heavy code then hits 55-90 tok/s.
+#   -Uncensored  run AtomicChat's abliterated build (custom\Inkling-2-Mini-Uncensored-AD-IQ3_S.gguf, 13.3 GB): the refusal
+#              direction is removed from the weights. Answers what the base refuses; ~1.5 MMLU points lower (AtomicChat).
+#              ~20 tok/s vs ~30 for the tuned pick (bigger experts: IQ3_S + IQ4_NL down). Their LoRA on top of the pick
+#              is slower (~10 tok/s) and crashes with the MoE cache, so it is not used.
+#              Not from Thinking Machines. You are responsible for how you use it. Fetch it with .\setup.ps1 -Uncensored.
 #   -Effort    thinking effort when the client does not set one: minimal, low, medium, high (model default), xhigh.
 #              Lower = fewer thinking tokens per reply (faster, less context used), at some cost in hard-task quality.
 #   -NoKeeper  serve llama-server directly on 8080, without the thinking keeper (see below)
@@ -15,6 +20,7 @@
 # build-rb\ (realugbun inkling2-speed fork, ~31 tok/s), else unsloth's prebuilt (~26 tok/s).
 # Weights are pinned in RAM (--load-mode mlock): under RAM pressure Windows paged the CPU experts out and decode fell to <1 tok/s. Needs ~10 GB free RAM at start.
 param([switch]$Safe, [switch]$Long, [switch]$Compress, [switch]$Greedy, [switch]$NoKeeper, [switch]$NoSpec,
+      [switch]$Uncensored,
       [ValidateSet("", "minimal", "low", "medium", "high", "xhigh")][string]$Effort = "")
 $fast = "$PSScriptRoot\build-fast\bin\Release\llama-server.exe"
 $ib = "$PSScriptRoot\build-ib\bin\Release\llama-server.exe"
@@ -28,6 +34,12 @@ elseif (Test-Path $fork) { $exe = $fork; $m = $mainline; $kind = "rb" }
 else { $exe = "$PSScriptRoot\llama\llama-server.exe"; $m = "$PSScriptRoot\custom\Inkling-2-Mini-mix-IQ3core-NVFP4outer.gguf" }
 if ($kind -ne "prebuilt" -and -not $NoSpec) { $spec = @("--spec-type", "ngram-mod") }
 if (-not (Test-Path $exe) -or -not (Test-Path $m)) { Write-Host "Not set up yet: run .\setup.ps1 first." -ForegroundColor Red; exit 1 }
+
+if ($Uncensored) {
+  $m = "$PSScriptRoot\custom\Inkling-2-Mini-Uncensored-AD-IQ3_S.gguf"
+  if (-not (Test-Path $m)) { Write-Host "Uncensored model not found. Run .\setup.ps1 -Uncensored to fetch it." -ForegroundColor Red; exit 1 }
+  Write-Host "uncensored: AtomicChat's abliterated build (you are responsible for how you use it)" -ForegroundColor Yellow
+}
 
 # RAM check. The model needs ~10 GB of free RAM and ~17 GB of commit. A browser can hold many GB of commit as
 # shared GPU memory (seen: 16 GB), which no process list shows; then the load fails or Windows pages the weights out.
@@ -58,7 +70,8 @@ if ($kind -eq "fast") {
     $ub = "80"; $ot = 'blk\.([0-7]|1[89]|2[0-3])\.ffn_.*_exps\.=CPU'
     $env:LLAMA_MOE_CACHE_SWAP = $null
   } else {
-    $ub = "1024"; $extra += @("--moe-cache-mib", "600", "--moe-cache-cpu-share", "0.95")
+    $cache = if ($Uncensored) { "560" } else { "600" }   # uncensored build's GPU tensors are bigger: 600 does not fit
+    $ub = "1024"; $extra += @("--moe-cache-mib", $cache, "--moe-cache-cpu-share", "0.95")
     $env:LLAMA_MOE_CACHE_SWAP = "1"
   }
 } elseif ($kind -eq "ib") {
